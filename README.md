@@ -39,7 +39,7 @@ Open it and a short tour shows the keys, asks for Screen Recording, Microphone a
 ## Parts
 
 - `Sources/RecorderCore`: timeline, cuts, screenshot choice, report text. No Apple media code, covered by `swift test`.
-- `Sources/T3Recorder`: the app.
+- `Sources/T3Recorder`: the app. `swift test` covers its export.
 - `scripts/bundle.sh`, `scripts/release.sh`: build, sign, ship.
 - Settings: `~/Library/Application Support/T3Recorder/config.json`.
 

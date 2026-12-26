@@ -118,26 +118,40 @@ enum Exporter {
         try FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
 
         let tl = try await timeline(p, in: dir, burnOverlays: true)
-        // An image generator can't draw the shapes, only the export can.
-        var fromClips = tl.video.animationTool == nil
-        if fromClips { fromClips = try await quickToJumpAround(p, in: dir) }
         let movie = out.appendingPathComponent("recording.mp4")
-        if includeVideo || !fromClips {
+        var isRendered = false
+        func render() async throws {
             status("Rendering video…")
             guard let session = AVAssetExportSession(asset: tl.composition, presetName: AVAssetExportPresetHEVC1920x1080) else {
                 throw RecorderError("This Mac can't export the video.")
             }
             session.videoComposition = tl.video
             try await session.export(to: movie, as: .mp4)
+            isRendered = true
+        }
+        func pick(from asset: AVAsset, look: AVVideoComposition?) async throws -> [FrameRef] {
+            status("Picking screenshots…")
+            let duration = try await asset.load(.duration).seconds
+            let changes = FramePicker.sceneChanges(samples: try await lumaSamples(asset, look: look, duration: duration))
+            let chosen = FramePicker.choose(FramePicker.moments(p, sceneChanges: changes, duration: duration))
+            return try await writeFrames(chosen, asset: asset, look: look, to: framesDir)
         }
 
-        status("Picking screenshots…")
-        let asset: AVAsset = fromClips ? tl.composition : AVURLAsset(url: movie)
-        let look = fromClips ? tl.video : nil
-        let duration = try await asset.load(.duration).seconds
-        let changes = FramePicker.sceneChanges(samples: try await lumaSamples(asset, look: look, duration: duration))
-        let chosen = FramePicker.choose(FramePicker.moments(p, sceneChanges: changes, duration: duration))
-        let frames = try await writeFrames(chosen, asset: asset, look: look, to: framesDir)
+        if includeVideo { try await render() }
+        var frames: [FrameRef] = []
+        // An image generator can't draw the shapes, only the export can.
+        if tl.video.animationTool == nil, try await quickToJumpAround(p, in: dir) {
+            do {
+                frames = try await pick(from: tl.composition, look: tl.video)
+            } catch {
+                // The export reads some clips the image generator refuses, and says what is wrong with a damaged one.
+                Log.info("no screenshots from the clips, rendering instead: \(error)")
+            }
+        }
+        if frames.isEmpty {
+            if !isRendered { try await render() }
+            frames = try await pick(from: AVURLAsset(url: movie), look: nil)
+        }
         guard !frames.isEmpty else { throw RecorderError("The recording can't be read.") }
 
         let size = (try? movie.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? .max

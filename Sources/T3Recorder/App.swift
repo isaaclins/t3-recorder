@@ -476,7 +476,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Render, clipboard. Also what the editor's Copy buttons run.
+    /// Export, clipboard. Also what the editor's Copy buttons run.
     @MainActor func deliver(_ project: Project, in dir: URL, withVideo: Bool = false) async throws {
         state = .working
         let result = try await Exporter.run(project, in: dir, includeVideo: withVideo) { [weak self] message in
