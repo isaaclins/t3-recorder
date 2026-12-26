@@ -109,28 +109,36 @@ enum Exporter {
         return AVVideoCompositionCoreAnimationTool(postProcessingAsVideoLayer: videoLayer, in: parent)
     }
 
-    /// The video is always rendered, the screenshots come out of it. `includeVideo` only decides whether it goes on the clipboard.
+    /// Rendering takes far longer than everything else, so the video is only made when it is asked for or has shapes burned in.
+    /// Otherwise the screenshots come straight from the recorded clips.
     static func run(_ p: Project, in dir: URL, includeVideo: Bool = false, status: @escaping @Sendable (String) -> Void) async throws -> ExportResult {
         let out = dir.appendingPathComponent("out")
         try? FileManager.default.removeItem(at: out)
         let framesDir = out.appendingPathComponent("frames")
         try FileManager.default.createDirectory(at: framesDir, withIntermediateDirectories: true)
 
-        status("Rendering video…")
         let tl = try await timeline(p, in: dir, burnOverlays: true)
+        // An image generator can't draw the shapes, only the export can.
+        var fromClips = tl.video.animationTool == nil
+        if fromClips { fromClips = try await quickToJumpAround(p, in: dir) }
         let movie = out.appendingPathComponent("recording.mp4")
-        guard let session = AVAssetExportSession(asset: tl.composition, presetName: AVAssetExportPresetHEVC1920x1080) else {
-            throw RecorderError("This Mac can't export the video.")
+        if includeVideo || !fromClips {
+            status("Rendering video…")
+            guard let session = AVAssetExportSession(asset: tl.composition, presetName: AVAssetExportPresetHEVC1920x1080) else {
+                throw RecorderError("This Mac can't export the video.")
+            }
+            session.videoComposition = tl.video
+            try await session.export(to: movie, as: .mp4)
         }
-        session.videoComposition = tl.video
-        try await session.export(to: movie, as: .mp4)
 
         status("Picking screenshots…")
-        let asset = AVURLAsset(url: movie)
+        let asset: AVAsset = fromClips ? tl.composition : AVURLAsset(url: movie)
+        let look = fromClips ? tl.video : nil
         let duration = try await asset.load(.duration).seconds
-        let changes = FramePicker.sceneChanges(samples: try await lumaSamples(asset, duration: duration))
+        let changes = FramePicker.sceneChanges(samples: try await lumaSamples(asset, look: look, duration: duration))
         let chosen = FramePicker.choose(FramePicker.moments(p, sceneChanges: changes, duration: duration))
-        let frames = try await writeFrames(chosen, asset: asset, to: framesDir)
+        let frames = try await writeFrames(chosen, asset: asset, look: look, to: framesDir)
+        guard !frames.isEmpty else { throw RecorderError("The recording can't be read.") }
 
         let size = (try? movie.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? .max
         let video: VideoDelivery = !includeVideo ? .leftOut : (size <= maxAttachmentBytes ? .attached : .tooBig)
@@ -139,6 +147,25 @@ enum Exporter {
         var files = [report] + frames.map { framesDir.appendingPathComponent($0.file) }
         if video == .attached { files.append(movie) }
         return ExportResult(files: files, video: video)
+    }
+
+    /// Every picture is decoded from the last complete frame before it. When those are far apart, hundreds of pictures take
+    /// much longer than rendering once from start to end.
+    private static func quickToJumpAround(_ p: Project, in dir: URL) async throws -> Bool {
+        for seg in p.segments {
+            guard let clip = p.clip(seg.clipID),
+                  let track = try await AVURLAsset(url: dir.appendingPathComponent(clip.videoFile)).loadTracks(withMediaType: .video).first else { continue }
+            for i in 1...10 {
+                let t = CMTime(seconds: seg.start + seg.length * Double(i) / 10, preferredTimescale: 600)
+                guard let cursor = track.makeSampleCursor(presentationTimeStamp: t) else { return false }
+                var steps = 0
+                while !cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue, cursor.stepInDecodeOrder(byCount: -1) == -1 {
+                    steps += 1
+                    if steps > 120 { return false }
+                }
+            }
+        }
+        return true
     }
 
     /// Puts files on the clipboard the way Finder does. Plain file URLs would reach T3 one file only.
@@ -151,8 +178,9 @@ enum Exporter {
     }
 
     /// One small grey picture per second (fewer on long recordings) to notice when the screen changes.
-    static func lumaSamples(_ asset: AVAsset, duration: Double) async throws -> [(t: Double, luma: [UInt8])] {
+    static func lumaSamples(_ asset: AVAsset, look: AVVideoComposition?, duration: Double) async throws -> [(t: Double, luma: [UInt8])] {
         let generator = AVAssetImageGenerator(asset: asset)
+        generator.videoComposition = look
         generator.maximumSize = CGSize(width: 320, height: 320)
         generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 2)
         generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 2)
@@ -160,12 +188,26 @@ enum Exporter {
         var out: [(t: Double, luma: [UInt8])] = []
         var t = 0.0
         while t < duration {
-            if let image = try? await generator.image(at: CMTime(seconds: t, preferredTimescale: 600)).image {
+            if let image = try await picture(at: t, from: generator) {
                 out.append((t, luma(image)))
             }
             t += step
         }
         return out
+    }
+
+    /// With a video composition a damaged clip gives black pictures instead of an error, so a black one is asked for again without it.
+    private static func picture(at t: Double, from generator: AVAssetImageGenerator) async throws -> CGImage? {
+        let time = CMTime(seconds: t, preferredTimescale: 600)
+        guard let image = try? await generator.image(at: time).image else { return nil }
+        if generator.videoComposition != nil, luma(image).allSatisfy({ $0 == 0 }) {
+            let plain = AVAssetImageGenerator(asset: generator.asset)
+            plain.maximumSize = generator.maximumSize
+            plain.requestedTimeToleranceBefore = generator.requestedTimeToleranceBefore
+            plain.requestedTimeToleranceAfter = generator.requestedTimeToleranceAfter
+            _ = try await plain.image(at: time)
+        }
+        return image
     }
 
     private static func luma(_ image: CGImage) -> [UInt8] {
@@ -180,14 +222,15 @@ enum Exporter {
         return pixels
     }
 
-    private static func writeFrames(_ moments: [Moment], asset: AVAsset, to dir: URL) async throws -> [FrameRef] {
+    private static func writeFrames(_ moments: [Moment], asset: AVAsset, look: AVVideoComposition?, to dir: URL) async throws -> [FrameRef] {
         let generator = AVAssetImageGenerator(asset: asset)
+        generator.videoComposition = look
         generator.maximumSize = CGSize(width: 1600, height: 1600)
         generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 30)
         generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 30)
         var out: [FrameRef] = []
         for m in moments {
-            guard let image = try? await generator.image(at: CMTime(seconds: m.t, preferredTimescale: 600)).image else { continue }
+            guard let image = try await picture(at: m.t, from: generator) else { continue }
             let name = String(format: "f-%02d-%02d-%d.jpg", Int(m.t) / 60, Int(m.t) % 60, Int(m.t * 10) % 10)
             guard let dest = CGImageDestinationCreateWithURL(dir.appendingPathComponent(name) as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else { continue }
             CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
