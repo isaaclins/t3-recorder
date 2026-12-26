@@ -18,5 +18,6 @@ let package = Package(
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .testTarget(name: "RecorderCoreTests", dependencies: ["RecorderCore"], path: "Tests/RecorderCoreTests", swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "T3RecorderTests", dependencies: ["T3Recorder", "RecorderCore"], path: "Tests/T3RecorderTests", swiftSettings: [.swiftLanguageMode(.v5)]),
     ]
 )
